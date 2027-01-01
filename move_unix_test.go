@@ -48,6 +48,46 @@ func TestMoveUnsupportedExclusiveRename(t *testing.T) {
 	}
 }
 
+func TestLinkMoveAfterUnlinkError(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "clip"), filepath.Join(dir, "trash")
+	if err := os.WriteFile(src, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Lstat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := resolveUnlinkError(src, dst, original, unix.EIO); err != unix.EIO {
+		t.Fatalf("both names still present: %v", err)
+	}
+	// The failed move rolled back the extra link. Retry with a lost reply.
+	if err := os.Link(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(src); err != nil {
+		t.Fatal(err)
+	}
+	if err := resolveUnlinkError(src, dst, original, unix.EIO); err != nil {
+		t.Fatalf("completed move reported as failed: %v", err)
+	}
+	if err := os.WriteFile(src, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := resolveUnlinkError(src, dst, original, unix.EIO); err != nil {
+		t.Fatalf("source name reused after move: %v", err)
+	}
+	if err := os.Rename(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := resolveUnlinkError(src, dst, original, unix.EIO); err != unix.EIO {
+		t.Fatalf("wrong file at destination: %v", err)
+	}
+}
+
 func TestMovePreservesRenameErrors(t *testing.T) {
 	for _, reason := range []error{unix.EXDEV, unix.EEXIST, unix.EACCES, unix.ENOENT} {
 		err := moveWithFallback("missing", "unused", func(string, string) error { return reason })

@@ -16,15 +16,23 @@ func moveByLink(src, dst string) error {
 		return err
 	}
 	if err := os.Remove(src); err != nil {
-		// Do not leave an extra trash entry or block a restore retry.
-		// A network error can also mean the unlink succeeded but its
-		// acknowledgement was lost. Never roll back the sole surviving name.
-		source, srcErr := os.Lstat(src)
-		linked, dstErr := os.Lstat(dst)
-		if srcErr == nil && dstErr == nil && os.SameFile(info, source) && os.SameFile(info, linked) {
-			_ = os.Remove(dst)
-		}
-		return err
+		return resolveUnlinkError(src, dst, info, err)
 	}
 	return nil
+}
+
+func resolveUnlinkError(src, dst string, original os.FileInfo, unlinkErr error) error {
+	source, srcErr := os.Lstat(src)
+	linked, dstErr := os.Lstat(dst)
+	if dstErr != nil || !os.SameFile(original, linked) {
+		return unlinkErr
+	}
+	// A network share may have completed the unlink but lost the reply.
+	if os.IsNotExist(srcErr) || (srcErr == nil && !os.SameFile(original, source)) {
+		return nil
+	}
+	if srcErr == nil {
+		_ = os.Remove(dst) // Both names still refer to the original.
+	}
+	return unlinkErr
 }
