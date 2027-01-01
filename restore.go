@@ -72,6 +72,21 @@ func restoreFile(st *Store, id, orig, moved, pending string) error {
 		}
 	} else if identity != pending {
 		return fmt.Errorf("trashed file changed during restore")
+	} else if dest, err := fileIdentity(orig); err == nil && dest == pending {
+		// A link-based move may have stopped between link and unlink. Both
+		// names match the recorded file. Require distinct directories too:
+		// two spellings of the same path must never delete the only copy.
+		trashDir, err := os.Stat(filepath.Dir(moved))
+		if err != nil {
+			return err
+		}
+		origDir, err := os.Stat(filepath.Dir(orig))
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(trashDir, origDir) {
+			return os.Remove(moved)
+		}
 	}
 	return moveNoReplace(moved, orig)
 }
