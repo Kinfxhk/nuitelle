@@ -71,9 +71,16 @@ func ImportFlow(v *Store, flowPath string) (media, progress, favs, playlists, it
 				progress++
 			}
 			if fav == 1 {
-				if on, _ := v.ToggleFavorite(nid, "default"); on {
-					favs++
+				v.mu.Lock()
+				res, insertErr := v.db.Exec(`INSERT OR IGNORE INTO profile_favorites(profile_id,media_id,created_at) VALUES('default',?,?)`, nid, time.Now().Unix())
+				v.mu.Unlock()
+				if insertErr != nil {
+					err = insertErr
+					ur.Close()
+					return
 				}
+				n, _ := res.RowsAffected()
+				favs += int(n)
 			}
 		}
 		ur.Close()
@@ -138,7 +145,6 @@ func ImportFlow(v *Store, flowPath string) (media, progress, favs, playlists, it
 		tr.Close()
 	}
 	_ = v.RebuildFTS()
-	_ = time.Now()
 	return
 }
 

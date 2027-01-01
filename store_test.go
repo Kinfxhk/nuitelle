@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 )
 
 func newTestStore(t *testing.T) *Store {
@@ -269,5 +271,63 @@ func TestBackupTo(t *testing.T) {
 	}
 	if err := st.BackupTo(out); err == nil {
 		t.Fatal("overwrite allowed")
+	}
+}
+
+// A request holding the last free connection must never wait for another one.
+func TestLibraryOperationsWithOneConnection(t *testing.T) {
+	for _, op := range []string{"tags", "suggestions", "export", "duplicates"} {
+		t.Run(op, func(t *testing.T) {
+			st := newTestStore(t)
+			for _, id := range []string{"a", "b", "c", "d"} {
+				if err := st.Upsert(Media{ID: id, Path: id + ".mp4", Size: 42, Title: id}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, id := range []string{"a", "b"} {
+				if err := st.SetPHash(id, "shared"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := st.AddTagAlias("short", "canonical"); err != nil {
+				t.Fatal(err)
+			}
+			st.db.SetMaxOpenConns(1)
+			// Unblock a regression so the test fails instead of hanging the suite.
+			timer := time.AfterFunc(5*time.Second, func() {
+				st.db.SetMaxOpenConns(4)
+				_ = st.db.Ping()
+			})
+			defer timer.Stop()
+			switch op {
+			case "tags":
+				if err := st.AddTags("a", []string{"short"}); err != nil {
+					t.Fatal(err)
+				}
+				if tags := st.tagsOf("a"); len(tags) != 1 || tags[0] != "canonical" {
+					t.Fatalf("tags: %v", tags)
+				}
+			case "suggestions":
+				if err := st.AddSuggestions("a", []Suggestion{{Name: "short"}}, "test"); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := st.ListSuggestions("a"); err != nil || len(got) != 1 || got[0].Name != "canonical" {
+					t.Fatalf("suggestions: %v %v", got, err)
+				}
+			case "export":
+				if backup, err := st.ExportAll(); err != nil || len(backup.Media) != 4 {
+					t.Fatalf("export: %v %v", backup, err)
+				}
+			case "duplicates":
+				groups, err := st.Duplicates(10)
+				if err != nil || len(groups) != 2 || groups[0].Hash != "shared" || groups[0].Count != 2 ||
+					groups[1].Count != 2 || !slices.Contains(groups[1].IDs, "c") || !slices.Contains(groups[1].IDs, "d") {
+					t.Errorf("duplicate groups must separate hashed and unhashed files: %+v %v", groups, err)
+				}
+			}
+			if st.db.Stats().WaitCount != 0 {
+				t.Error("waited for a second database connection")
+			}
+		})
 	}
 }

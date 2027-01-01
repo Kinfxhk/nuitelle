@@ -59,4 +59,10 @@ INSERT INTO trash VALUES('f1','t','/media/a.mp4',0,'',0,'[]');
 	if len(ps) != 1 || ps[0].Count != 1 {
 		t.Fatalf("playlist: %+v", ps)
 	}
+	if _, _, _, _, _, _, _, err := ImportFlow(st, flow); err != nil {
+		t.Fatal(err)
+	}
+	if !st.IsFavorite(got.ID, "default") {
+		t.Fatal("re-import removed the existing favorite")
+	}
 }

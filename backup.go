@@ -45,11 +45,16 @@ func (s *Store) ExportAll() (*Backup, error) {
 	for rows.Next() {
 		var m BackupMedia
 		if rows.Scan(&m.ID, &m.Path, &m.Title, &m.Size, &m.MtimeNS, &m.DurationMs, &m.Width, &m.Height, &m.Vcodec, &m.Acodec, &m.AddedAt) == nil {
-			m.Tags = s.tagsOf(m.ID)
 			b.Media = append(b.Media, m)
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range b.Media {
+		b.Media[i].Tags = s.tagsOf(b.Media[i].ID)
+	}
 	if cs, err := s.Collections(); err == nil {
 		b.Collections = cs
 	}
@@ -76,14 +81,7 @@ func (s *Store) ImportAll(b *Backup) (mediaCount, playlistCount int, err error) 
 	}
 	defer tx.Rollback()
 
-	resolve := func(name string) string {
-		var target string
-		if tx.QueryRow(`SELECT target FROM tag_alias WHERE alias=?`, name).Scan(&target) == nil {
-			return target
-		}
-		return name
-	}
-
+	mediaIDs := make(map[string]string)
 	for _, m := range b.Media {
 		title := m.Title
 		if title == "" {
@@ -94,6 +92,9 @@ func (s *Store) ImportAll(b *Backup) (mediaCount, playlistCount int, err error) 
 			if _, err := tx.Exec(`UPDATE media SET title=?,size=?,mtime_ns=?,duration_ms=?,width=?,height=?,vcodec=?,acodec=? WHERE id=?`,
 				title, m.Size, m.MtimeNS, m.DurationMs, m.Width, m.Height, m.Vcodec, m.Acodec, existing); err != nil {
 				return 0, 0, err
+			}
+			if m.ID != "" && m.ID != existing {
+				mediaIDs[m.ID] = existing
 			}
 			m.ID = existing
 		} else {
@@ -108,7 +109,7 @@ func (s *Store) ImportAll(b *Backup) (mediaCount, playlistCount int, err error) 
 			m.ID = id
 		}
 		for _, raw := range m.Tags {
-			name := resolve(raw)
+			name := resolveTag(tx, raw)
 			if _, err := tx.Exec(`INSERT OR IGNORE INTO tags(name) VALUES(?)`, name); err != nil {
 				return 0, 0, err
 			}
@@ -149,6 +150,9 @@ func (s *Store) ImportAll(b *Backup) (mediaCount, playlistCount int, err error) 
 		var ord int
 		_ = tx.QueryRow(`SELECT COALESCE(MAX(ord),0)+1 FROM playlist_items WHERE playlist_id=?`, pid).Scan(&ord)
 		for _, mid := range p.Items {
+			if local, ok := mediaIDs[mid]; ok {
+				mid = local
+			}
 			var exists int
 			_ = tx.QueryRow(`SELECT COUNT(*) FROM media WHERE id=?`, mid).Scan(&exists)
 			if exists == 0 {

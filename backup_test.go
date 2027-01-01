@@ -34,3 +34,26 @@ func TestBackupRoundTrip(t *testing.T) {
 		t.Fatalf("playlists: %+v", pls)
 	}
 }
+
+func TestImportPlaylistUsesMergedMediaID(t *testing.T) {
+	st := newTestStore(t)
+	if err := st.Upsert(Media{ID: "local", Path: "/media/clip.mp4"}); err != nil {
+		t.Fatal(err)
+	}
+	b := &Backup{
+		Media:     []BackupMedia{{ID: "old", Path: "/media/clip.mp4"}},
+		Playlists: []BackupPlaylist{{Name: "List", Items: []string{"old"}}},
+	}
+	for range 2 {
+		if _, _, err := st.ImportAll(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ps, err := st.Playlists()
+	if err != nil || len(ps) != 1 {
+		t.Fatalf("playlists: %+v %v", ps, err)
+	}
+	if items, err := st.PlaylistItems(ps[0].ID); err != nil || len(items) != 1 || items[0].ID != "local" {
+		t.Fatalf("items: %+v %v", items, err)
+	}
+}

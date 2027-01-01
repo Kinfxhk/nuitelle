@@ -442,7 +442,7 @@ func (s *Store) AddTags(id string, names []string) error {
 		if n == "" {
 			continue
 		}
-		n = s.ResolveTag(n)
+		n = resolveTag(tx, n)
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO tags(name) VALUES(?)`, n); err != nil {
 			return err
 		}

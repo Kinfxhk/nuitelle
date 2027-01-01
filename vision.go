@@ -43,7 +43,7 @@ func (s *Store) AddSuggestions(mediaID string, tags []Suggestion, model string) 
 	}
 	defer tx.Rollback()
 	for _, t := range tags {
-		name := s.ResolveTag(t.Name)
+		name := resolveTag(tx, t.Name)
 		if name == "" {
 			continue
 		}

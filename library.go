@@ -95,10 +95,10 @@ func (s *Store) DeleteCollection(id string) error {
 	return err
 }
 
-// ResolveTag follows one alias hop.
-func (s *Store) ResolveTag(name string) string {
+// resolveTag follows one alias hop on the caller's connection.
+func resolveTag(db dbConn, name string) string {
 	var target string
-	if err := s.db.QueryRow(`SELECT target FROM tag_alias WHERE alias=?`, name).Scan(&target); err == nil {
+	if err := db.QueryRow(`SELECT target FROM tag_alias WHERE alias=?`, name).Scan(&target); err == nil {
 		return target
 	}
 	return name
@@ -218,65 +218,57 @@ func (s *Store) Duplicates(limit int) ([]DuplicateGroup, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT phash, duration_ms/2000, COUNT(*) FROM media WHERE trashed=0 AND phash<>''
+	// Read group keys and their members from one snapshot and one connection.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT phash, duration_ms/2000 FROM media WHERE trashed=0 AND phash<>''
  GROUP BY phash, duration_ms/2000 HAVING COUNT(*)>1 ORDER BY COUNT(*) DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
 	var out []DuplicateGroup
-	seen := map[string]bool{}
+	defer rows.Close()
 	for rows.Next() {
 		var hash string
 		var bucket int64
-		var count int
-		if rows.Scan(&hash, &bucket, &count) != nil {
-			continue
+		if err := rows.Scan(&hash, &bucket); err != nil {
+			return nil, err
 		}
-		ids, titles := s.mediaByHash(hash, bucket)
-		for _, id := range ids {
-			seen[id] = true
+		ids, titles, err := duplicateMembers(tx, `phash=? AND duration_ms/2000=?`, hash, bucket)
+		if err != nil {
+			return nil, err
 		}
 		out = append(out, DuplicateGroup{Hash: hash, Count: len(ids), IDs: ids, Titles: titles})
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	// Fallback: same size + duration for items without a hash.
-	rows2, err := s.db.Query(`SELECT size,duration_ms,COUNT(*) FROM media WHERE trashed=0 AND size>0 AND phash=''
+	rows2, err := tx.Query(`SELECT size,duration_ms FROM media WHERE trashed=0 AND size>0 AND phash=''
  GROUP BY size,duration_ms HAVING COUNT(*)>1 ORDER BY size DESC LIMIT ?`, limit)
 	if err != nil {
-		return out, nil
+		return nil, err
 	}
+	defer rows2.Close()
 	for rows2.Next() {
 		var size, dur int64
-		var count int
-		if rows2.Scan(&size, &dur, &count) != nil {
-			continue
+		if err := rows2.Scan(&size, &dur); err != nil {
+			return nil, err
 		}
-		ids, titles, _ := s.mediaBySizeDuration(size, dur)
+		ids, titles, err := duplicateMembers(tx, `phash='' AND size=? AND duration_ms=?`, size, dur)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, DuplicateGroup{Size: size, DurationMs: dur, Count: len(ids), IDs: ids, Titles: titles})
 	}
-	rows2.Close()
-	return out, nil
+	return out, rows2.Err()
 }
 
-func (s *Store) mediaByHash(hash string, bucket int64) ([]string, []string) {
-	rows, err := s.db.Query(`SELECT id,title FROM media WHERE trashed=0 AND phash=? AND duration_ms/2000=? ORDER BY added_at`, hash, bucket)
-	if err != nil {
-		return nil, nil
-	}
-	defer rows.Close()
-	var ids, titles []string
-	for rows.Next() {
-		var id, t string
-		if rows.Scan(&id, &t) == nil {
-			ids = append(ids, id)
-			titles = append(titles, t)
-		}
-	}
-	return ids, titles
-}
-
-func (s *Store) mediaBySizeDuration(size, dur int64) ([]string, []string, error) {
-	rows, err := s.db.Query(`SELECT id,title FROM media WHERE trashed=0 AND size=? AND duration_ms=? ORDER BY added_at`, size, dur)
+func duplicateMembers(tx *sql.Tx, filter string, args ...any) ([]string, []string, error) {
+	rows, err := tx.Query(`SELECT id,title FROM media WHERE trashed=0 AND `+filter+` ORDER BY added_at`, args...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -284,10 +276,11 @@ func (s *Store) mediaBySizeDuration(size, dur int64) ([]string, []string, error)
 	var ids, titles []string
 	for rows.Next() {
 		var id, t string
-		if rows.Scan(&id, &t) == nil {
-			ids = append(ids, id)
-			titles = append(titles, t)
+		if err := rows.Scan(&id, &t); err != nil {
+			return nil, nil, err
 		}
+		ids = append(ids, id)
+		titles = append(titles, t)
 	}
 	return ids, titles, rows.Err()
 }
