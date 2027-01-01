@@ -93,6 +93,30 @@ func clearLoginFailures(ip string) {
 	delete(loginFails, ip)
 }
 
+type mediaJobStatus struct {
+	Running bool   `json:"running"`
+	Error   string `json:"error,omitempty"`
+}
+
+// Keep finished results available to polling clients, but only running jobs
+// block another request for the same item.
+func startMediaJob(jobs *sync.Map, id string, run func() error) bool {
+	running := mediaJobStatus{Running: true}
+	if prev, loaded := jobs.LoadOrStore(id, running); loaded {
+		if prev.(mediaJobStatus).Running || !jobs.CompareAndSwap(id, prev, running) {
+			return false
+		}
+	}
+	go func() {
+		var status mediaJobStatus
+		if err := run(); err != nil {
+			status.Error = err.Error()
+		}
+		jobs.Store(id, status)
+	}()
+	return true
+}
+
 // buildMux registers every route. Tests drive it directly with httptest.
 func buildMux(cfg *Config, st *Store) *http.ServeMux {
 	mux := http.NewServeMux()
@@ -483,7 +507,9 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 
 	var visionJobs sync.Map
 
-	var batchJobs sync.Map
+	var batchMu sync.Mutex
+	var batchCancel context.CancelFunc
+	var batchJob map[string]any
 
 	mux.HandleFunc("GET /api/suggestions", func(w http.ResponseWriter, r *http.Request) {
 		items, err := st.PendingSuggestions(300)
@@ -492,13 +518,13 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 			return
 		}
 		out := map[string]any{"items": items}
-		if v, ok := batchJobs.Load("current"); ok {
-			out["job"] = v
+		batchMu.Lock()
+		if batchJob != nil {
+			out["job"] = batchJob
 		}
+		batchMu.Unlock()
 		writeJSON(w, 200, out)
 	})
-
-	var batchCancel context.CancelFunc
 
 	mux.HandleFunc("POST /api/ai/tag-batch", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -519,25 +545,41 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 			writeJSON(w, 400, map[string]string{"error": "no media"})
 			return
 		}
-		if _, busy := batchJobs.Load("current"); busy {
+		batchMu.Lock()
+		if batchCancel != nil {
+			batchMu.Unlock()
 			writeJSON(w, 200, map[string]any{"started": false, "running": true})
 			return
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		batchCancel = cancel
-		_ = st.StartJob("batch", "batch", "", len(ids))
-		batchJobs.Store("current", map[string]any{"running": true, "total": len(ids), "done": 0})
+		batchJob = map[string]any{"running": true, "total": len(ids), "done": 0}
+		batchMu.Unlock()
+		if err := st.StartJob("batch", "batch", "", len(ids)); err != nil {
+			batchMu.Lock()
+			cancel()
+			batchCancel, batchJob = nil, nil
+			batchMu.Unlock()
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
 		go func(ids []string) {
 			done, failed := TagBatch(ctx, cfg, st, ids, body.Model, body.Frames, func(n int) {
 				st.UpdateJob("batch", float64(n)/float64(len(ids)))
-				batchJobs.Store("current", map[string]any{"running": true, "total": len(ids), "done": n})
+				batchMu.Lock()
+				batchJob = map[string]any{"running": true, "total": len(ids), "done": n}
+				batchMu.Unlock()
 			})
+			batchMu.Lock()
+			defer batchMu.Unlock()
 			state := "done"
 			if ctx.Err() != nil {
 				state = "cancelled"
 			}
 			st.FinishJob("batch", state, "")
-			batchJobs.Store("current", map[string]any{"running": false, "total": len(ids), "done": done, "failed": failed})
+			cancel()
+			batchCancel = nil
+			batchJob = map[string]any{"running": false, "total": len(ids), "done": done, "failed": failed}
 		}(ids)
 		writeJSON(w, 200, map[string]any{"started": true, "total": len(ids)})
 	})
@@ -987,8 +1029,13 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 	})
 
 	mux.HandleFunc("POST /api/jobs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
-		if r.PathValue("id") == "batch" && batchCancel != nil {
+		batchMu.Lock()
+		cancelled := r.PathValue("id") == "batch" && batchCancel != nil
+		if cancelled {
 			batchCancel()
+		}
+		batchMu.Unlock()
+		if cancelled {
 			writeJSON(w, 200, map[string]bool{"cancelled": true})
 			return
 		}
@@ -1020,19 +1067,13 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 			Frames int    `json:"frames"`
 		}
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
-		if _, busy := visionJobs.Load(id); busy {
+		if !startMediaJob(&visionJobs, id, func() error {
+			_, err := TagMedia(cfg, st, id, body.Model, body.Frames)
+			return err
+		}) {
 			writeJSON(w, 200, map[string]bool{"started": false, "running": true})
 			return
 		}
-		visionJobs.Store(id, map[string]any{"running": true})
-		go func() {
-			_, err := TagMedia(cfg, st, id, body.Model, body.Frames)
-			if err != nil {
-				visionJobs.Store(id, map[string]any{"running": false, "error": err.Error()})
-			} else {
-				visionJobs.Store(id, map[string]any{"running": false})
-			}
-		}()
 		writeJSON(w, 200, map[string]bool{"started": true})
 	})
 
@@ -1132,19 +1173,13 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		if body.Model == "" {
 			body.Model = cfg.WhisperModel
 		}
-		if _, busy := subsJobs.Load(id); busy {
+		if !startMediaJob(&subsJobs, id, func() error {
+			_, err := GenerateSubtitles(cfg, st, id, SubOptions{Model: body.Model, Lang: body.Lang, Translate: body.Translate})
+			return err
+		}) {
 			writeJSON(w, 200, map[string]bool{"started": false, "running": true})
 			return
 		}
-		subsJobs.Store(id, map[string]any{"running": true})
-		go func() {
-			_, err := GenerateSubtitles(cfg, st, id, SubOptions{Model: body.Model, Lang: body.Lang, Translate: body.Translate})
-			if err != nil {
-				subsJobs.Store(id, map[string]any{"running": false, "error": err.Error()})
-			} else {
-				subsJobs.Store(id, map[string]any{"running": false})
-			}
-		}()
 		writeJSON(w, 200, map[string]bool{"started": true})
 	})
 
