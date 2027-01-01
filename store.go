@@ -479,6 +479,9 @@ func (s *Store) SetTrashed(id string, v bool) error {
 		n = 1
 	}
 	_, err := s.db.Exec(`UPDATE media SET trashed=? WHERE id=?`, n, id)
+	if err == nil && !v {
+		s.refreshFTSLocked(id)
+	}
 	return err
 }
 

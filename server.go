@@ -1343,7 +1343,7 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		}
 		var items []map[string]string
 		for _, m := range all {
-			if _, err := os.Stat(m.Path); err != nil {
+			if _, err := os.Stat(m.Path); os.IsNotExist(err) {
 				items = append(items, map[string]string{"id": m.ID, "title": m.Title})
 				if len(items) >= 500 {
 					break
@@ -1361,7 +1361,7 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		}
 		removed := 0
 		for _, m := range all {
-			if _, err := os.Stat(m.Path); err != nil {
+			if _, err := os.Stat(m.Path); os.IsNotExist(err) {
 				if st.RemoveMedia(m.ID) == nil {
 					removed++
 				}
@@ -1728,6 +1728,9 @@ func makeCoverAt(cfg *Config, m Media, atMs int64) error {
 }
 
 func trashMedia(cfg *Config, st *Store, m Media) error {
+	if m.Trashed {
+		return fmt.Errorf("media already trashed")
+	}
 	moved, err := moveToTrash(cfg, m)
 	if err != nil {
 		return err
@@ -1741,47 +1744,68 @@ func trashMedia(cfg *Config, st *Store, m Media) error {
 func restoreMedia(st *Store, m Media) error {
 	orig, moved, ok := st.TrashRecord(m.ID)
 	if ok {
-		if _, err := os.Stat(moved); err == nil {
-			if err := os.MkdirAll(filepath.Dir(orig), 0o700); err == nil {
-				if err := os.Rename(moved, orig); err != nil {
-					return err
-				}
-			}
+		if err := os.MkdirAll(filepath.Dir(orig), 0o700); err != nil {
+			return err
 		}
-		_ = st.ClearTrashRecord(m.ID)
+		// Reserve the destination so a new file at the old path is never replaced.
+		dst, err := os.OpenFile(orig, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		if err := renameToReserved(moved, dst); err != nil {
+			return err
+		}
+		if err := st.ClearTrashRecord(m.ID); err != nil {
+			return err
+		}
 	}
 	return st.SetTrashed(m.ID, false)
+}
+
+func renameToReserved(src string, dst *os.File) error {
+	err := dst.Close()
+	if err == nil {
+		err = os.Rename(src, dst.Name())
+	}
+	if err != nil {
+		_ = os.Remove(dst.Name())
+	}
+	return err
 }
 
 func moveToTrash(cfg *Config, m Media) (string, error) {
 	// Prefer the deepest configured root that contains the file.
 	root := ""
 	for _, r := range cfg.Roots {
-		if strings.HasPrefix(m.Path, r+string(os.PathSeparator)) && len(r) > len(root) {
+		r = filepath.Clean(r)
+		rel, err := filepath.Rel(r, m.Path)
+		if err == nil && filepath.IsLocal(rel) && rel != "." && len(r) > len(root) {
 			root = r
 		}
 	}
 	if root == "" {
 		return "", fmt.Errorf("file is outside configured folders")
 	}
-	name := fmt.Sprintf("%d_%s", time.Now().Unix(), filepath.Base(m.Path))
 	// The CIFS mount can be nested below a configured root; rename across the
 	// mount boundary fails with EXDEV, so fall back to a trash folder in the
 	// file's own directory (same filesystem).
 	candidates := []string{
-		filepath.Join(root, ".vela-trash", name),
-		filepath.Join(filepath.Dir(m.Path), ".vela-trash", name),
+		filepath.Join(root, ".nuitelle-trash"),
+		filepath.Join(filepath.Dir(m.Path), ".nuitelle-trash"),
 	}
 	var lastErr error
-	for _, dst := range candidates {
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+	for _, dir := range candidates {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			lastErr = err
 			continue
 		}
-		if err := os.Rename(m.Path, dst); err == nil {
-			return dst, nil
-		} else {
+		dst, err := os.CreateTemp(dir, "*_"+filepath.Base(m.Path))
+		if err != nil {
 			lastErr = err
+			continue
+		}
+		if lastErr = renameToReserved(m.Path, dst); lastErr == nil {
+			return dst.Name(), nil
 		}
 	}
 	return "", lastErr

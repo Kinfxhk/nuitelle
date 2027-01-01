@@ -370,6 +370,8 @@ func (s *Store) RemoveMedia(id string) error {
 		`DELETE FROM media_tags WHERE media_id=?`,
 		`DELETE FROM media_people WHERE media_id=?`,
 		`DELETE FROM progress WHERE media_id=?`,
+		`DELETE FROM markers WHERE media_id=?`,
+		`DELETE FROM profile_favorites WHERE media_id=?`,
 		`DELETE FROM subtitle WHERE media_id=?`,
 		`DELETE FROM tag_suggestion WHERE media_id=?`,
 		`DELETE FROM playlist_items WHERE media_id=?`,
