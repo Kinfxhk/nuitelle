@@ -328,7 +328,10 @@ func translateSRT(cfg *Config, srt, target string) (string, error) {
 			"temperature": 0,
 		}
 		b, _ := json.Marshal(payload)
-		req, _ := http.NewRequest("POST", strings.TrimRight(url, "/")+"/chat/completions", bytes.NewReader(b))
+		req, err := http.NewRequest("POST", strings.TrimRight(url, "/")+"/chat/completions", bytes.NewReader(b))
+		if err != nil {
+			return "", fmt.Errorf("translator: %w", err)
+		}
 		req.Header.Set("Content-Type", "application/json")
 		if cfg.TranslatorKey != "" {
 			req.Header.Set("Authorization", "Bearer "+cfg.TranslatorKey)

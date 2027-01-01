@@ -29,7 +29,7 @@ func DiscoverSidecars(st *Store, m Media) {
 		if ext != ".srt" && ext != ".vtt" && ext != ".ass" && ext != ".ssa" {
 			continue
 		}
-		lang := strings.TrimSuffix(strings.TrimPrefix(name, base+"."), filepath.Ext(name))
+		lang := strings.TrimPrefix(strings.TrimSuffix(name, filepath.Ext(name)), base)
 		lang = strings.TrimPrefix(lang, ".")
 		if lang == "" {
 			lang = "und"

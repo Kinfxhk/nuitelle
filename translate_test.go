@@ -36,3 +36,10 @@ func TestTranslateSRT(t *testing.T) {
 		t.Fatalf("bad output: %q", out)
 	}
 }
+
+func TestInvalidTranslatorURL(t *testing.T) {
+	cfg := &Config{TranslatorURL: "http://[invalid"}
+	if _, err := translateSRT(cfg, "1\n00:00:01,000 --> 00:00:02,000\nHello\n", "fr"); err == nil {
+		t.Fatal("expected a malformed translator URL error")
+	}
+}

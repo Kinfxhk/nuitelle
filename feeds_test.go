@@ -53,3 +53,9 @@ func TestIsMediaURL(t *testing.T) {
 		t.Fatal("accepted html")
 	}
 }
+
+func TestInvalidFeedURL(t *testing.T) {
+	if _, err := PollFeed(t.Context(), &Config{}, newTestStore(t), Feed{URL: "http://[invalid"}); err == nil {
+		t.Fatal("expected a malformed feed URL error")
+	}
+}

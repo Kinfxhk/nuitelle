@@ -119,6 +119,9 @@ func startMediaJob(jobs *sync.Map, id string, run func() error) bool {
 
 // buildMux registers every route. Tests drive it directly with httptest.
 func buildMux(cfg *Config, st *Store) *http.ServeMux {
+	if cfg.PasswordHash != "" && cfg.SessionKey == "" {
+		cfg.SessionKey = newSessionKey()
+	}
 	mux := http.NewServeMux()
 	registerPeopleRoutes(mux, cfg, st)
 
@@ -152,9 +155,6 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 			noteLoginFailure(ip)
 			writeJSON(w, 401, map[string]string{"error": "wrong code"})
 			return
-		}
-		if cfg.SessionKey == "" {
-			cfg.SessionKey = newSessionKey()
 		}
 		clearLoginFailures(ip)
 		setSessionCookie(w, cfg)
@@ -250,6 +250,18 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		case ".m3u8":
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			w.Header().Set("Cache-Control", "no-cache")
+			if height > 0 {
+				// Relative URLs do not inherit the playlist's height query.
+				data, err := os.ReadFile(full)
+				if err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				q := "?height=" + strconv.Itoa(height)
+				playlist := strings.NewReplacer("init.mp4", "init.mp4"+q, ".m4s", ".m4s"+q).Replace(string(data))
+				http.ServeContent(w, r, name, time.Time{}, strings.NewReader(playlist))
+				return
+			}
 		case ".m4s":
 			w.Header().Set("Content-Type", "video/iso.segment")
 			w.Header().Set("Cache-Control", "public, max-age=86400")
@@ -945,7 +957,10 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		}
 		defer resp.Body.Close()
 		var out map[string]any
-		_ = json.NewDecoder(resp.Body).Decode(&out)
+		if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&out) != nil || out == nil {
+			writeJSON(w, 200, map[string]bool{"hapticsd": false})
+			return
+		}
 		out["hapticsd"] = true
 		writeJSON(w, 200, out)
 	})
@@ -1649,7 +1664,7 @@ func normalizeLayout(raw string) string {
 		return defaultLayout
 	}
 	var m map[string]any
-	if json.Unmarshal([]byte(raw), &m) != nil {
+	if json.Unmarshal([]byte(raw), &m) != nil || m == nil {
 		return defaultLayout
 	}
 	if _, ok := m["version"]; !ok {

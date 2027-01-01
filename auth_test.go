@@ -45,3 +45,16 @@ func TestTOTPVector(t *testing.T) {
 		t.Fatalf("totp: %s", got)
 	}
 }
+
+func TestSessionKeyReadyBeforeRequests(t *testing.T) {
+	cfg := &Config{PasswordHash: "configured"}
+	buildMux(cfg, nil)
+	key := cfg.SessionKey
+	if key == "" {
+		t.Fatal("first login would need to write shared config")
+	}
+	buildMux(cfg, nil)
+	if cfg.SessionKey != key {
+		t.Fatal("existing session key changed")
+	}
+}

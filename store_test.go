@@ -189,6 +189,9 @@ func TestNormalizeLayout(t *testing.T) {
 	if !foundPeople {
 		t.Fatal("people missing")
 	}
+	if normalizeLayout("null") != defaultLayout {
+		t.Fatal("null layout not replaced")
+	}
 	if normalizeLayout("{bad") == "" {
 		t.Fatal("invalid layout not replaced")
 	}
