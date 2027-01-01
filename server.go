@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
@@ -1790,38 +1791,6 @@ func trashMedia(cfg *Config, st *Store, m Media) error {
 	return st.SetTrashed(m.ID, true)
 }
 
-func restoreMedia(st *Store, m Media) error {
-	orig, moved, ok := st.TrashRecord(m.ID)
-	if ok {
-		if err := os.MkdirAll(filepath.Dir(orig), 0o700); err != nil {
-			return err
-		}
-		// Reserve the destination so a new file at the old path is never replaced.
-		dst, err := os.OpenFile(orig, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		if err := renameToReserved(moved, dst); err != nil {
-			return err
-		}
-		if err := st.ClearTrashRecord(m.ID); err != nil {
-			return err
-		}
-	}
-	return st.SetTrashed(m.ID, false)
-}
-
-func renameToReserved(src string, dst *os.File) error {
-	err := dst.Close()
-	if err == nil {
-		err = os.Rename(src, dst.Name())
-	}
-	if err != nil {
-		_ = os.Remove(dst.Name())
-	}
-	return err
-}
-
 func moveToTrash(cfg *Config, m Media) (string, error) {
 	// Prefer the deepest configured root that contains the file.
 	root := ""
@@ -1848,13 +1817,9 @@ func moveToTrash(cfg *Config, m Media) (string, error) {
 			lastErr = err
 			continue
 		}
-		dst, err := os.CreateTemp(dir, "*_"+filepath.Base(m.Path))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if lastErr = renameToReserved(m.Path, dst); lastErr == nil {
-			return dst.Name(), nil
+		dst := filepath.Join(dir, rand.Text()+filepath.Ext(m.Path))
+		if lastErr = moveNoReplace(m.Path, dst); lastErr == nil {
+			return dst, nil
 		}
 	}
 	return "", lastErr

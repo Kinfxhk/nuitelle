@@ -86,6 +86,10 @@ CREATE TABLE IF NOT EXISTS trash(
   trash_path TEXT NOT NULL,
   at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pending_restore(
+  media_id TEXT PRIMARY KEY REFERENCES trash(media_id) ON DELETE CASCADE,
+  file_id TEXT NOT NULL
+);
 `
 
 func OpenStore(path string) (*Store, error) {
@@ -510,13 +514,6 @@ func (s *Store) RecordTrash(id, orig, moved string) error {
 func (s *Store) TrashRecord(id string) (orig, moved string, ok bool) {
 	err := s.db.QueryRow(`SELECT orig_path,trash_path FROM trash WHERE media_id=?`, id).Scan(&orig, &moved)
 	return orig, moved, err == nil
-}
-
-func (s *Store) ClearTrashRecord(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, err := s.db.Exec(`DELETE FROM trash WHERE media_id=?`, id)
-	return err
 }
 
 func (s *Store) SetProgress(id, profile string, ms int64) error {

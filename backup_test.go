@@ -37,11 +37,12 @@ func TestBackupRoundTrip(t *testing.T) {
 
 func TestImportPlaylistUsesMergedMediaID(t *testing.T) {
 	st := newTestStore(t)
-	if err := st.Upsert(Media{ID: "local", Path: "/media/clip.mp4"}); err != nil {
+	const path = "fixtures/clip.mp4"
+	if err := st.Upsert(Media{ID: "local", Path: path}); err != nil {
 		t.Fatal(err)
 	}
 	b := &Backup{
-		Media:     []BackupMedia{{ID: "old", Path: "/media/clip.mp4"}},
+		Media:     []BackupMedia{{ID: "old", Path: path}},
 		Playlists: []BackupPlaylist{{Name: "List", Items: []string{"old"}}},
 	}
 	for range 2 {

@@ -90,6 +90,128 @@ func TestRestoreKeepsRecordOnFailure(t *testing.T) {
 	}
 }
 
+func TestMoveNoReplaceCompetingWriter(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 30; i++ {
+		dir, err := os.MkdirTemp(root, "race")
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, dst := filepath.Join(dir, "saved"), filepath.Join(dir, "clip")
+		if err := os.WriteFile(src, []byte("saved"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		done := make(chan error)
+		go func() {
+			<-start
+			done <- moveNoReplace(src, dst)
+		}()
+		close(start)
+		writer, writeErr := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if writeErr == nil {
+			if _, err := writer.WriteString("other"); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		moveErr := <-done
+		if (writeErr == nil) == (moveErr == nil) {
+			t.Fatalf("expected exactly one winner: write %v, move %v", writeErr, moveErr)
+		}
+		want := "saved"
+		if writeErr == nil {
+			want = "other"
+			if data, err := os.ReadFile(src); err != nil || string(data) != "saved" {
+				t.Fatalf("lost trash file: %q %v", data, err)
+			}
+		}
+		if data, err := os.ReadFile(dst); err != nil || string(data) != want {
+			t.Fatalf("wrong winner: %q %v", data, err)
+		}
+	}
+}
+
+func TestRestoreRetryAfterMove(t *testing.T) {
+	for _, tc := range []struct{ name, trigger string }{
+		{"record", "BEFORE DELETE ON trash"},
+		{"flag", "BEFORE UPDATE OF trashed ON media"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			db := filepath.Join(root, "library.db")
+			st, err := OpenStore(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			m := Media{ID: "clip", Path: filepath.Join(root, "clip.mp4")}
+			if err := os.WriteFile(m.Path, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Upsert(m); err != nil {
+				t.Fatal(err)
+			}
+			if err := trashMedia(&Config{Roots: []string{root}}, st, m); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.db.Exec("CREATE TEMP TRIGGER fail_restore " + tc.trigger +
+				" BEGIN SELECT RAISE(ABORT, 'interrupted'); END"); err != nil {
+				t.Fatal(err)
+			}
+			if err := restoreMedia(st, m); err == nil || !strings.Contains(err.Error(), "interrupted") {
+				t.Fatalf("expected database error, got %v", err)
+			}
+			if _, _, ok := st.TrashRecord(m.ID); !ok {
+				t.Fatal("lost record before restore committed")
+			}
+			if current, err := st.Get(m.ID); err != nil || !current.Trashed {
+				t.Fatalf("lost trash state: %+v %v", current, err)
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			st, err = OpenStore(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			// An unrelated file at the restored path must not count as a successful retry.
+			aside := filepath.Join(root, "aside")
+			if err := os.Rename(m.Path, aside); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(m.Path, []byte("impostor"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := restoreMedia(st, m); err == nil {
+				t.Fatal("accepted a different file")
+			}
+			if err := os.Remove(m.Path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(aside, m.Path); err != nil {
+				t.Fatal(err)
+			}
+			if err := restoreMedia(st, m); err != nil {
+				t.Fatalf("could not resume restore: %v", err)
+			}
+			if current, err := st.Get(m.ID); err != nil || current.Trashed {
+				t.Fatalf("still trashed: %+v %v", current, err)
+			}
+			if _, _, ok := st.TrashRecord(m.ID); ok {
+				t.Fatal("stale record after restore")
+			}
+			if b, err := os.ReadFile(m.Path); err != nil || string(b) != "original" {
+				t.Fatalf("restored %q: %v", b, err)
+			}
+		})
+	}
+}
+
 func TestMissingCleanupSkipsStatErrors(t *testing.T) {
 	st := newTestStore(t)
 	root := t.TempDir()
