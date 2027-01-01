@@ -356,7 +356,6 @@ func cmdScan(args []string) {
 	defer st.Close()
 	ps, _ := LoadPlugins(c.PluginDir)
 	SetPlugins(ps)
-	ReloadBlacklist(st)
 	total := 0
 	for _, root := range c.Roots {
 		n, err := ScanRoot(st, root, full)
@@ -654,12 +653,16 @@ func cmdBlacklist(args []string) {
 				dry = true
 			}
 		}
-		ReloadBlacklist(st)
+		rules, err := st.Blacklist()
+		if err != nil {
+			fmt.Println("blacklist:", err)
+			os.Exit(1)
+		}
 		rows, _ := st.AllMediaPaths()
 		n := 0
 		for _, m := range rows {
 			full, _ := st.Get(m.ID)
-			if MatchBlacklist(full.Title, full.Path, full.DurationMs) {
+			if MatchBlacklist(rules, full.Title, full.Path, full.DurationMs) {
 				n++
 				if n <= 10 {
 					fmt.Println("  ", full.Title)
@@ -953,7 +956,6 @@ func cmdImport(args []string) {
 	if b.Layout != "" {
 		_ = st.SetLayout(b.Layout)
 	}
-	_ = st.RebuildFTS()
 	fmt.Printf("imported %d media, %d playlists\n", ms, ps)
 }
 

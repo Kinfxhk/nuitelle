@@ -666,7 +666,7 @@ function syncLock(){
 }
 new MutationObserver(syncLock).observe(document.body,{subtree:true,attributes:true,attributeFilter:['class','open']});
 window.addEventListener('popstate',()=>{
-  const pl=document.querySelector('#player'); if(pl&&pl.open) pl.close();
+  const pl=document.querySelector('#player'); if(pl&&pl.open) closePlayer();
   document.querySelectorAll('.panel.open').forEach(x=>x.classList.remove('open'));
   syncLock();
 });
@@ -1220,8 +1220,15 @@ $('#peopleSort').onchange=()=>{ if(state.view==='people') loadPeople(); };
 let peopleQTimer;
 $('#peopleQ').addEventListener('input',()=>{ clearTimeout(peopleQTimer); peopleQTimer=setTimeout(()=>{ if(state.view==='people') loadPeople(); },220); });
 
+{
+  const v=$('#video');
+  let ts=null;
+  v.addEventListener('touchstart',e=>{ if(e.touches.length!==1) return; ts={x:e.touches[0].clientX,y:e.touches[0].clientY}; },{passive:true});
+  v.addEventListener('touchend',e=>{ if(!ts) return; const dx=e.changedTouches[0].clientX-ts.x, dy=e.changedTouches[0].clientY-ts.y; if(Math.abs(dx)>60&&Math.abs(dy)<50){ v.currentTime=Math.max(0,Math.min(v.duration||0,v.currentTime+(dx>0?10:-10))); } else if(dy>90&&Math.abs(dx)<60){ closePlayer(); } ts=null; },{passive:true});
+}
 async function openPlayer(id){
   const d=await api('/api/media/'+id);
+  if(state.current?.id!==id) state.abA=state.abB=null;
   state.current=d.item; const m=d.item;
   $('#pTitle').textContent=m.title;
   $('#pMeta').textContent=[fmtDur(m.duration_ms),m.width?`${m.width}×${m.height}`:'',m.vcodec,m.acodec,fmtSize(m.size)].filter(Boolean).join(' · ');
@@ -1254,9 +1261,6 @@ async function openPlayer(id){
       navigator.mediaSession.setActionHandler('nexttrack',()=>$('#nextBtn').click());
     }catch(e){}
   }
-  let ts=null;
-  v.addEventListener('touchstart',e=>{ if(e.touches.length!==1) return; ts={x:e.touches[0].clientX,y:e.touches[0].clientY}; },{passive:true});
-  v.addEventListener('touchend',e=>{ if(!ts) return; const dx=e.changedTouches[0].clientX-ts.x, dy=e.changedTouches[0].clientY-ts.y; if(Math.abs(dx)>60&&Math.abs(dy)<50){ v.currentTime=Math.max(0,Math.min(v.duration||0,v.currentTime+(dx>0?10:-10))); } else if(dy>90&&Math.abs(dx)<60){ closePlayer(); } ts=null; },{passive:true});
   v.onplaying=()=>bp.classList.add('hidden');
   v.onpause=()=>{ if(v.readyState<2) bp.classList.remove('hidden'); };
   v.onwaiting=()=>bp.classList.remove('hidden');
@@ -1430,9 +1434,12 @@ async function loadMarkers(id){
   });
 }
 async function loadSubs(id){
-  const sel=$('#subSel'); sel.innerHTML=''; sel.style.display='none';
+  if(state.current?.id!==id) return;
+  const sel=$('#subSel'); sel.style.display='none';
+  $('#subOff').style.display='none'; applyTrack('');
   const d=await api('/api/media/'+id+'/subtitles');
-  state.subs=d.items||[];
+  if(state.current?.id!==id) return;
+  sel.innerHTML=''; state.subs=d.items||[];
   if(!state.subs.length) return;
   const off=document.createElement('option'); off.value=''; off.textContent=t('off'); sel.appendChild(off);
   state.subs.forEach(x=>{ const o=document.createElement('option'); o.value=x.url; o.textContent=(x.kind==='translation'?'⇄ ':'')+x.lang+(x.kind==='external'?' · file':(x.kind==='transcript'?' · whisper':'')); sel.appendChild(o); });

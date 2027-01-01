@@ -43,7 +43,7 @@ func (s *Store) AddSuggestions(mediaID string, tags []Suggestion, model string) 
 	}
 	defer tx.Rollback()
 	for _, t := range tags {
-		name := s.ResolveTag(t.Name)
+		name := resolveTag(tx, t.Name)
 		if name == "" {
 			continue
 		}
@@ -291,8 +291,7 @@ func (s *Store) PendingSuggestions(limit int) ([]PendingSuggestion, error) {
 }
 
 func (s *Store) MediaIDsUnder(prefix string) ([]string, error) {
-	prefix = strings.TrimRight(prefix, "/")
-	rows, err := s.db.Query(`SELECT id FROM media WHERE trashed=0 AND path LIKE ? ESCAPE '\' ORDER BY path`, escLike(prefix)+"%")
+	rows, err := s.db.Query(`SELECT id FROM media WHERE trashed=0 AND instr(path,?)=1 ORDER BY path`, folderPrefix(prefix))
 	if err != nil {
 		return nil, err
 	}

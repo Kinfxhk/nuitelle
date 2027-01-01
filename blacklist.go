@@ -74,15 +74,9 @@ func (s *Store) RemoveBlacklist(id string) error {
 	return err
 }
 
-var activeBlacklist []BlacklistRule
-
-func ReloadBlacklist(st *Store) {
-	activeBlacklist, _ = st.Blacklist()
-}
-
 // MatchBlacklist reports whether a file looks like an advert.
-func MatchBlacklist(title, path string, durationMs int64) bool {
-	for _, r := range activeBlacklist {
+func MatchBlacklist(rules []BlacklistRule, title, path string, durationMs int64) bool {
+	for _, r := range rules {
 		if r.re == nil || !r.re.MatchString(title) && !r.re.MatchString(path) {
 			continue
 		}

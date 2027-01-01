@@ -24,7 +24,7 @@ func HLSDir(cfg *Config, id string, height int) string {
 // StartHLS kicks off an HLS transcode if needed and returns the playlist path.
 func StartHLS(cfg *Config, st *Store, id string, height int) (string, error) {
 	m, err := st.Get(id)
-	if err != nil {
+	if err != nil || m.Trashed {
 		return "", fmt.Errorf("media not found")
 	}
 	dir := HLSDir(cfg, id, height)

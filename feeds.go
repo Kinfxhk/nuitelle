@@ -134,7 +134,10 @@ type feedDoc struct {
 // PollFeed fetches one feed and ingests new media URLs.
 func PollFeed(ctx context.Context, cfg *Config, st *Store, f Feed) (ingested int, err error) {
 	client := &http.Client{Timeout: 30 * time.Second}
-	req, _ := http.NewRequestWithContext(ctx, "GET", f.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", f.URL, nil)
+	if err != nil {
+		return 0, err
+	}
 	req.Header.Set("User-Agent", "Nuitelle/feeds")
 	resp, err := client.Do(req)
 	if err != nil {

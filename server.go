@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
@@ -93,8 +94,35 @@ func clearLoginFailures(ip string) {
 	delete(loginFails, ip)
 }
 
+type mediaJobStatus struct {
+	Running bool   `json:"running"`
+	Error   string `json:"error,omitempty"`
+}
+
+// Keep finished results available to polling clients, but only running jobs
+// block another request for the same item.
+func startMediaJob(jobs *sync.Map, id string, run func() error) bool {
+	running := mediaJobStatus{Running: true}
+	if prev, loaded := jobs.LoadOrStore(id, running); loaded {
+		if prev.(mediaJobStatus).Running || !jobs.CompareAndSwap(id, prev, running) {
+			return false
+		}
+	}
+	go func() {
+		var status mediaJobStatus
+		if err := run(); err != nil {
+			status.Error = err.Error()
+		}
+		jobs.Store(id, status)
+	}()
+	return true
+}
+
 // buildMux registers every route. Tests drive it directly with httptest.
 func buildMux(cfg *Config, st *Store) *http.ServeMux {
+	if cfg.PasswordHash != "" && cfg.SessionKey == "" {
+		cfg.SessionKey = newSessionKey()
+	}
 	mux := http.NewServeMux()
 	registerPeopleRoutes(mux, cfg, st)
 
@@ -128,9 +156,6 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 			noteLoginFailure(ip)
 			writeJSON(w, 401, map[string]string{"error": "wrong code"})
 			return
-		}
-		if cfg.SessionKey == "" {
-			cfg.SessionKey = newSessionKey()
 		}
 		clearLoginFailures(ip)
 		setSessionCookie(w, cfg)
@@ -226,6 +251,18 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		case ".m3u8":
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			w.Header().Set("Cache-Control", "no-cache")
+			if height > 0 {
+				// Relative URLs do not inherit the playlist's height query.
+				data, err := os.ReadFile(full)
+				if err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				q := "?height=" + strconv.Itoa(height)
+				playlist := strings.NewReplacer("init.mp4", "init.mp4"+q, ".m4s", ".m4s"+q).Replace(string(data))
+				http.ServeContent(w, r, name, time.Time{}, strings.NewReader(playlist))
+				return
+			}
 		case ".m4s":
 			w.Header().Set("Content-Type", "video/iso.segment")
 			w.Header().Set("Cache-Control", "public, max-age=86400")
@@ -483,7 +520,9 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 
 	var visionJobs sync.Map
 
-	var batchJobs sync.Map
+	var batchMu sync.Mutex
+	var batchCancel context.CancelFunc
+	var batchJob map[string]any
 
 	mux.HandleFunc("GET /api/suggestions", func(w http.ResponseWriter, r *http.Request) {
 		items, err := st.PendingSuggestions(300)
@@ -492,13 +531,13 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 			return
 		}
 		out := map[string]any{"items": items}
-		if v, ok := batchJobs.Load("current"); ok {
-			out["job"] = v
+		batchMu.Lock()
+		if batchJob != nil {
+			out["job"] = batchJob
 		}
+		batchMu.Unlock()
 		writeJSON(w, 200, out)
 	})
-
-	var batchCancel context.CancelFunc
 
 	mux.HandleFunc("POST /api/ai/tag-batch", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -519,25 +558,41 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 			writeJSON(w, 400, map[string]string{"error": "no media"})
 			return
 		}
-		if _, busy := batchJobs.Load("current"); busy {
+		batchMu.Lock()
+		if batchCancel != nil {
+			batchMu.Unlock()
 			writeJSON(w, 200, map[string]any{"started": false, "running": true})
 			return
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		batchCancel = cancel
-		_ = st.StartJob("batch", "batch", "", len(ids))
-		batchJobs.Store("current", map[string]any{"running": true, "total": len(ids), "done": 0})
+		batchJob = map[string]any{"running": true, "total": len(ids), "done": 0}
+		batchMu.Unlock()
+		if err := st.StartJob("batch", "batch", "", len(ids)); err != nil {
+			batchMu.Lock()
+			cancel()
+			batchCancel, batchJob = nil, nil
+			batchMu.Unlock()
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
 		go func(ids []string) {
 			done, failed := TagBatch(ctx, cfg, st, ids, body.Model, body.Frames, func(n int) {
 				st.UpdateJob("batch", float64(n)/float64(len(ids)))
-				batchJobs.Store("current", map[string]any{"running": true, "total": len(ids), "done": n})
+				batchMu.Lock()
+				batchJob = map[string]any{"running": true, "total": len(ids), "done": n}
+				batchMu.Unlock()
 			})
+			batchMu.Lock()
+			defer batchMu.Unlock()
 			state := "done"
 			if ctx.Err() != nil {
 				state = "cancelled"
 			}
 			st.FinishJob("batch", state, "")
-			batchJobs.Store("current", map[string]any{"running": false, "total": len(ids), "done": done, "failed": failed})
+			cancel()
+			batchCancel = nil
+			batchJob = map[string]any{"running": false, "total": len(ids), "done": done, "failed": failed}
 		}(ids)
 		writeJSON(w, 200, map[string]any{"started": true, "total": len(ids)})
 	})
@@ -569,7 +624,6 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		if b.Layout != "" {
 			_ = st.SetLayout(b.Layout)
 		}
-		_ = st.RebuildFTS()
 		writeJSON(w, 200, map[string]any{"media": ms, "playlists": ps})
 	})
 
@@ -904,7 +958,10 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		}
 		defer resp.Body.Close()
 		var out map[string]any
-		_ = json.NewDecoder(resp.Body).Decode(&out)
+		if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&out) != nil || out == nil {
+			writeJSON(w, 200, map[string]bool{"hapticsd": false})
+			return
+		}
 		out["hapticsd"] = true
 		writeJSON(w, 200, out)
 	})
@@ -988,8 +1045,13 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 	})
 
 	mux.HandleFunc("POST /api/jobs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
-		if r.PathValue("id") == "batch" && batchCancel != nil {
+		batchMu.Lock()
+		cancelled := r.PathValue("id") == "batch" && batchCancel != nil
+		if cancelled {
 			batchCancel()
+		}
+		batchMu.Unlock()
+		if cancelled {
 			writeJSON(w, 200, map[string]bool{"cancelled": true})
 			return
 		}
@@ -1021,19 +1083,13 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 			Frames int    `json:"frames"`
 		}
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
-		if _, busy := visionJobs.Load(id); busy {
+		if !startMediaJob(&visionJobs, id, func() error {
+			_, err := TagMedia(cfg, st, id, body.Model, body.Frames)
+			return err
+		}) {
 			writeJSON(w, 200, map[string]bool{"started": false, "running": true})
 			return
 		}
-		visionJobs.Store(id, map[string]any{"running": true})
-		go func() {
-			_, err := TagMedia(cfg, st, id, body.Model, body.Frames)
-			if err != nil {
-				visionJobs.Store(id, map[string]any{"running": false, "error": err.Error()})
-			} else {
-				visionJobs.Store(id, map[string]any{"running": false})
-			}
-		}()
 		writeJSON(w, 200, map[string]bool{"started": true})
 	})
 
@@ -1133,19 +1189,13 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		if body.Model == "" {
 			body.Model = cfg.WhisperModel
 		}
-		if _, busy := subsJobs.Load(id); busy {
+		if !startMediaJob(&subsJobs, id, func() error {
+			_, err := GenerateSubtitles(cfg, st, id, SubOptions{Model: body.Model, Lang: body.Lang, Translate: body.Translate})
+			return err
+		}) {
 			writeJSON(w, 200, map[string]bool{"started": false, "running": true})
 			return
 		}
-		subsJobs.Store(id, map[string]any{"running": true})
-		go func() {
-			_, err := GenerateSubtitles(cfg, st, id, SubOptions{Model: body.Model, Lang: body.Lang, Translate: body.Translate})
-			if err != nil {
-				subsJobs.Store(id, map[string]any{"running": false, "error": err.Error()})
-			} else {
-				subsJobs.Store(id, map[string]any{"running": false})
-			}
-		}()
 		writeJSON(w, 200, map[string]bool{"started": true})
 	})
 
@@ -1343,7 +1393,7 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		}
 		var items []map[string]string
 		for _, m := range all {
-			if _, err := os.Stat(m.Path); err != nil {
+			if _, err := os.Stat(m.Path); os.IsNotExist(err) {
 				items = append(items, map[string]string{"id": m.ID, "title": m.Title})
 				if len(items) >= 500 {
 					break
@@ -1361,7 +1411,7 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		}
 		removed := 0
 		for _, m := range all {
-			if _, err := os.Stat(m.Path); err != nil {
+			if _, err := os.Stat(m.Path); os.IsNotExist(err) {
 				if st.RemoveMedia(m.ID) == nil {
 					removed++
 				}
@@ -1615,7 +1665,7 @@ func normalizeLayout(raw string) string {
 		return defaultLayout
 	}
 	var m map[string]any
-	if json.Unmarshal([]byte(raw), &m) != nil {
+	if json.Unmarshal([]byte(raw), &m) != nil || m == nil {
 		return defaultLayout
 	}
 	if _, ok := m["version"]; !ok {
@@ -1728,6 +1778,9 @@ func makeCoverAt(cfg *Config, m Media, atMs int64) error {
 }
 
 func trashMedia(cfg *Config, st *Store, m Media) error {
+	if m.Trashed {
+		return fmt.Errorf("media already trashed")
+	}
 	moved, err := moveToTrash(cfg, m)
 	if err != nil {
 		return err
@@ -1738,50 +1791,35 @@ func trashMedia(cfg *Config, st *Store, m Media) error {
 	return st.SetTrashed(m.ID, true)
 }
 
-func restoreMedia(st *Store, m Media) error {
-	orig, moved, ok := st.TrashRecord(m.ID)
-	if ok {
-		if _, err := os.Stat(moved); err == nil {
-			if err := os.MkdirAll(filepath.Dir(orig), 0o700); err == nil {
-				if err := os.Rename(moved, orig); err != nil {
-					return err
-				}
-			}
-		}
-		_ = st.ClearTrashRecord(m.ID)
-	}
-	return st.SetTrashed(m.ID, false)
-}
-
 func moveToTrash(cfg *Config, m Media) (string, error) {
 	// Prefer the deepest configured root that contains the file.
 	root := ""
 	for _, r := range cfg.Roots {
-		if strings.HasPrefix(m.Path, r+string(os.PathSeparator)) && len(r) > len(root) {
+		r = filepath.Clean(r)
+		rel, err := filepath.Rel(r, m.Path)
+		if err == nil && filepath.IsLocal(rel) && rel != "." && len(r) > len(root) {
 			root = r
 		}
 	}
 	if root == "" {
 		return "", fmt.Errorf("file is outside configured folders")
 	}
-	name := fmt.Sprintf("%d_%s", time.Now().Unix(), filepath.Base(m.Path))
 	// The CIFS mount can be nested below a configured root; rename across the
 	// mount boundary fails with EXDEV, so fall back to a trash folder in the
 	// file's own directory (same filesystem).
 	candidates := []string{
-		filepath.Join(root, ".vela-trash", name),
-		filepath.Join(filepath.Dir(m.Path), ".vela-trash", name),
+		filepath.Join(root, ".nuitelle-trash"),
+		filepath.Join(filepath.Dir(m.Path), ".nuitelle-trash"),
 	}
 	var lastErr error
-	for _, dst := range candidates {
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+	for _, dir := range candidates {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			lastErr = err
 			continue
 		}
-		if err := os.Rename(m.Path, dst); err == nil {
+		dst := filepath.Join(dir, rand.Text()+filepath.Ext(m.Path))
+		if lastErr = moveNoReplace(m.Path, dst); lastErr == nil {
 			return dst, nil
-		} else {
-			lastErr = err
 		}
 	}
 	return "", lastErr
