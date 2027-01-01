@@ -569,7 +569,6 @@ func buildMux(cfg *Config, st *Store) *http.ServeMux {
 		if b.Layout != "" {
 			_ = st.SetLayout(b.Layout)
 		}
-		_ = st.RebuildFTS()
 		writeJSON(w, 200, map[string]any{"media": ms, "playlists": ps})
 	})
 

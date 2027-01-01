@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -313,21 +314,46 @@ func (s *Store) Home(profile string) (map[string]any, error) {
 	return map[string]any{"continue": cont, "recent": recent, "favorites": favs}, nil
 }
 
+// Include the separator so a folder never matches a similarly named sibling.
+func folderPrefix(path string) string {
+	sep := string(os.PathSeparator)
+	return strings.TrimRight(filepath.FromSlash(path), sep) + sep
+}
+
 // RemapPaths rewrites a path prefix after a folder/NAS move.
 func (s *Store) RemapPaths(oldPrefix, newPrefix string) (int64, error) {
-	oldPrefix = strings.TrimRight(oldPrefix, "/")
-	newPrefix = strings.TrimRight(newPrefix, "/")
 	if oldPrefix == "" || newPrefix == "" {
 		return 0, fmt.Errorf("prefixes required")
 	}
+	oldPrefix, newPrefix = folderPrefix(oldPrefix), folderPrefix(newPrefix)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(`UPDATE media SET path=? || substr(path,?) WHERE path LIKE ? ESCAPE '\'`,
-		newPrefix, len(oldPrefix)+1, escLike(oldPrefix)+"%")
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback()
+	// SQLite substr and length both count characters, including in Unicode paths.
+	res, err := tx.Exec(`UPDATE media SET path=?1 || substr(path,length(?2)+1) WHERE instr(path,?2)=1`, newPrefix, oldPrefix)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	for _, col := range []string{"orig_path", "trash_path"} {
+		if _, err := tx.Exec(`UPDATE trash SET `+col+`=?1 || substr(`+col+`,length(?2)+1) WHERE instr(`+col+`,?2)=1`, newPrefix, oldPrefix); err != nil {
+			return 0, err
+		}
+	}
+	if err := rebuildFTS(tx); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // LibraryHealth reports cheap, index-level problems. Filesystem checks are in the API layer.

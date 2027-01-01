@@ -20,8 +20,12 @@ var videoExt = map[string]bool{
 
 // ScanRoot indexes one folder. Unchanged files are skipped unless full is set.
 func ScanRoot(st *Store, root string, full bool) (int, error) {
+	rules, err := st.Blacklist()
+	if err != nil {
+		return 0, err
+	}
 	count := 0
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil // unreadable entry: skip, keep walking
 		}
@@ -32,7 +36,7 @@ func ScanRoot(st *Store, root string, full bool) (int, error) {
 			}
 			return nil
 		}
-		if !videoExt[strings.ToLower(filepath.Ext(path))] {
+		if !videoExt[strings.ToLower(filepath.Ext(path))] || strings.HasSuffix(strings.ToLower(path), ".part.mp4") {
 			return nil
 		}
 		info, err := d.Info()
@@ -43,11 +47,16 @@ func ScanRoot(st *Store, root string, full bool) (int, error) {
 		if info.Size() == 0 {
 			return nil
 		}
-		if old, ok := st.Existing(path); ok && !full && old.MtimeNS == info.ModTime().UnixNano() && old.Size == info.Size() {
-			return nil
+		id := mediaID(path)
+		if old, ok := st.Existing(path); ok {
+			if !full && old.MtimeNS == info.ModTime().UnixNano() && old.Size == info.Size() {
+				return nil
+			}
+			// Remaps and imports can preserve an ID derived from a different path.
+			id = old.ID
 		}
 		m := Media{
-			ID:      mediaID(path),
+			ID:      id,
 			Path:    path,
 			Title:   titleOf(path),
 			Size:    info.Size(),
@@ -55,7 +64,7 @@ func ScanRoot(st *Store, root string, full bool) (int, error) {
 			AddedAt: time.Now().Unix(),
 		}
 		probe(&m)
-		if MatchBlacklist(m.Title, m.Path, m.DurationMs) {
+		if MatchBlacklist(rules, m.Title, m.Path, m.DurationMs) {
 			return nil
 		}
 		if err := st.Upsert(m); err != nil {

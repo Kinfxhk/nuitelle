@@ -230,28 +230,40 @@ func (s *Store) Jobs() ([]map[string]any, error) {
 func (s *Store) RebuildFTS() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.db.Exec(`DELETE FROM media_fts`); err != nil {
-		return err
-	}
-	rows, err := s.db.Query(`SELECT id,title,path FROM media WHERE trashed=0`)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	type row struct{ id, title, path string }
-	var all []row
+	defer tx.Rollback()
+	if err := rebuildFTS(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Rebuild in the same transaction as the changes to the library. Readers keep
+// seeing the previous index until the entire replacement is ready.
+func rebuildFTS(tx *sql.Tx) error {
+	if _, err := tx.Exec(`DELETE FROM media_fts`); err != nil {
+		return err
+	}
+	rows, err := tx.Query(`SELECT m.id,m.title,m.path,
+ COALESCE((SELECT GROUP_CONCAT(t.name,' ') FROM media_tags mt JOIN tags t ON t.id=mt.tag_id WHERE mt.media_id=m.id),'')
+ FROM media m WHERE m.trashed=0`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
 	for rows.Next() {
-		var r row
-		if rows.Scan(&r.id, &r.title, &r.path) == nil {
-			all = append(all, r)
+		var id, title, path, tags string
+		if err := rows.Scan(&id, &title, &path, &tags); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO media_fts(id,title,body) VALUES(?,?,?)`, id, title, strings.ToLower(title+" "+path+" "+tags)); err != nil {
+			return err
 		}
 	}
-	rows.Close()
-	for _, r := range all {
-		var tags string
-		_ = s.db.QueryRow(`SELECT COALESCE(GROUP_CONCAT(t.name,' '),'') FROM media_tags mt JOIN tags t ON t.id=mt.tag_id WHERE mt.media_id=?`, r.id).Scan(&tags)
-		s.db.Exec(`INSERT INTO media_fts(id,title,body) VALUES(?,?,?)`, r.id, r.title, strings.ToLower(r.title+" "+r.path+" "+tags))
-	}
-	return nil
+	return rows.Err()
 }
 
 func (s *Store) UpdateTitle(id, title string) error {

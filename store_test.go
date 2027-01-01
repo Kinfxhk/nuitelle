@@ -331,3 +331,21 @@ func TestLibraryOperationsWithOneConnection(t *testing.T) {
 		})
 	}
 }
+
+func TestRebuildFTSRollsBackOnFailure(t *testing.T) {
+	st := newTestStore(t)
+	m := seedMedia(t, st, "sample")[0]
+	if err := st.AddTags(m.ID, []string{"nature"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`ALTER TABLE media_tags RENAME TO unavailable`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RebuildFTS(); err == nil {
+		t.Fatal("rebuild silently dropped tag data")
+	}
+	var n int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM media_fts WHERE media_fts MATCH 'nature'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("previous index lost: %d %v", n, err)
+	}
+}

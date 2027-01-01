@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -166,37 +165,13 @@ func (s *Store) ImportAll(b *Backup) (mediaCount, playlistCount int, err error) 
 		playlistCount++
 	}
 
+	if err := rebuildFTS(tx); err != nil {
+		return 0, 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
 	}
-	_ = s.rebuildFTSLocked()
 	return mediaCount, playlistCount, nil
-}
-
-// rebuildFTSLocked rebuilds the index assuming the caller holds s.mu.
-func (s *Store) rebuildFTSLocked() error {
-	if _, err := s.db.Exec(`DELETE FROM media_fts`); err != nil {
-		return err
-	}
-	rows, err := s.db.Query(`SELECT id,title,path FROM media WHERE trashed=0`)
-	if err != nil {
-		return err
-	}
-	type row struct{ id, title, path string }
-	var all []row
-	for rows.Next() {
-		var r row
-		if rows.Scan(&r.id, &r.title, &r.path) == nil {
-			all = append(all, r)
-		}
-	}
-	rows.Close()
-	for _, r := range all {
-		var tags string
-		_ = s.db.QueryRow(`SELECT COALESCE(GROUP_CONCAT(t.name,' '),'') FROM media_tags mt JOIN tags t ON t.id=mt.tag_id WHERE mt.media_id=?`, r.id).Scan(&tags)
-		s.db.Exec(`INSERT INTO media_fts(id,title,body) VALUES(?,?,?)`, r.id, r.title, strings.ToLower(r.title+" "+r.path+" "+tags))
-	}
-	return nil
 }
 
 func fallback(v, def string) string {
